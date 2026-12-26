@@ -148,8 +148,17 @@ static Handoff deserializeHandoffPayload(const uint8_t* beg, const uint8_t* end)
 
 // Either acquires unique ownership over the given `className` mutex,
 // or attempts to pass the commandline to the existing instance.
-static wil::unique_mutex acquireMutexOrAttemptHandoff(const wchar_t* className, int nCmdShow)
+// On return, the result is non-empty when we own the single-instance mutex.
+// When the result is empty, `handedOff` disambiguates the two empty cases:
+//   * handedOff == true  -> our command line was successfully passed to the
+//                           existing instance; this process should now exit.
+//   * handedOff == false -> we could neither acquire the mutex nor hand off
+//                           (e.g. the existing instance was busy/hung but we
+//                           chose not to kill a healthy window). The caller
+//                           must NOT silently self-terminate in this case.
+static wil::unique_mutex acquireMutexOrAttemptHandoff(const wchar_t* className, int nCmdShow, bool& handedOff)
 {
+    handedOff = false;
     // If the process that owns the mutex has not finished creating the window yet,
     // FindWindowW will return nullptr. We'll retry a few times just in case.
     // At the 1.5x growth rate, this will retry up to ~30s in total.
@@ -186,6 +195,8 @@ static wil::unique_mutex acquireMutexOrAttemptHandoff(const wchar_t* className, 
 
             if (SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 5000, nullptr))
             {
+                // The existing instance accepted our command line; we can exit.
+                handedOff = true;
                 return {};
             }
         }
@@ -193,6 +204,105 @@ static wil::unique_mutex acquireMutexOrAttemptHandoff(const wchar_t* className, 
         Sleep(sleep);
     }
 
+    // We only reach this point after the full handoff backoff above (~30s of
+    // CreateMutex + SMTO_ABORTIFHUNG handoff attempts) has genuinely failed.
+    // The existing instance still owns the mutex but never accepted the handoff.
+    //
+    // SMTO_ABORTIFHUNG returning failure is NOT proof that the instance is dead.
+    // It also fails for a perfectly HEALTHY instance that is merely busy for a
+    // few seconds: a modal loop, a settings reload, heavy GC/JIT, an in-progress
+    // WM_COPYDATA, or a debugger break. Hard-killing in that case would destroy
+    // every open tab/shell/SSH/build with no graceful shutdown. So before we
+    // touch the process, we must PROVE it is actually hung, then try to close it
+    // gracefully, and only as a true last resort terminate it.
+    if (const auto hwnd = FindWindowW(className, nullptr))
+    {
+        // Gate 1: the OS must agree the window is hung (ghosted / not pumping
+        // messages). IsHungAppWindow is the same check the shell uses to draw
+        // "(Not Responding)". If it returns FALSE the window is alive, so we
+        // fall through WITHOUT killing anything.
+        bool windowIsHung = IsHungAppWindow(hwnd) != FALSE;
+
+        // Gate 2: corroborate with a dedicated blocking probe. SMTO_BLOCK (no
+        // SMTO_ABORTIFHUNG) makes us wait the full timeout on a trivial WM_NULL;
+        // if even that fails to get a reply the window really is wedged. This
+        // guards against IsHungAppWindow's heuristics racing a window that just
+        // recovered.
+        if (windowIsHung)
+        {
+            DWORD_PTR probeResult = 0;
+            const auto replied = SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_BLOCK, 4000, &probeResult);
+            windowIsHung = (replied == 0);
+        }
+
+        if (windowIsHung)
+        {
+            // Gate 3: graceful first. Ask the window to close itself by posting
+            // WM_CLOSE (non-blocking, so a still-hung window can't wedge us), which
+            // lets the app shut down its tabs/shells normally if it's able to.
+            // Give it a bounded window to release the mutex before we hard-kill.
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+
+            if (wil::unique_mutex mutex{ OpenMutexW(SYNCHRONIZE, FALSE, className) })
+            {
+                const auto result = WaitForSingleObject(mutex.get(), 3000);
+                if (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED)
+                {
+                    return mutex;
+                }
+                mutex.reset();
+            }
+
+            // Still not released. Re-confirm the window is the same one and STILL
+            // hung — a graceful close may have woken it, and the PID may have
+            // changed if it exited and a new instance claimed the class. Re-resolve
+            // the PID from the SAME hwnd right before terminating (never a stale
+            // PID from an earlier lookup), and never terminate PID 0 or ourselves.
+            if (IsHungAppWindow(hwnd))
+            {
+                DWORD zombiePid = 0;
+                if (GetWindowThreadProcessId(hwnd, &zombiePid) &&
+                    zombiePid != 0 &&
+                    zombiePid != GetCurrentProcessId())
+                {
+                    if (wil::unique_handle proc{ OpenProcess(PROCESS_TERMINATE, FALSE, zombiePid) })
+                    {
+                        TerminateProcess(proc.get(), 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Wait briefly for the (gracefully closed or terminated) instance to release
+    // the mutex, then try to acquire it. WAIT_ABANDONED means the owning process
+    // died while holding it — we still get ownership.
+    if (wil::unique_mutex mutex{ OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, className) })
+    {
+        const auto result = WaitForSingleObject(mutex.get(), 3000);
+        if (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED)
+        {
+            return mutex;
+        }
+        // Timed out — we don't own the mutex, so release our handle.
+        mutex.reset();
+    }
+
+    // Last resort: try CreateMutex once more in case the instance just exited.
+    {
+        wil::unique_mutex mutex{ CreateMutexW(nullptr, TRUE, className) };
+        if (GetLastError() != ERROR_ALREADY_EXISTS && mutex)
+        {
+            return mutex;
+        }
+    }
+
+    // We could neither acquire the mutex nor (safely) take over from the existing
+    // instance. We did NOT hand off our command line. Returning a bare
+    // wil::unique_mutex{} here is ambiguous with "handoff succeeded" at the call
+    // site, so the caller distinguishes the two cases explicitly (see the use of
+    // acquireMutexOrAttemptHandoff in WindowEmperor::HandleCommandlineArgs) and
+    // must NOT silently TerminateProcess(GetCurrentProcess()) on this path.
     return {};
 }
 
@@ -481,13 +591,33 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
 
     // Windows Terminal is a single-instance application. Either acquire ownership
     // over the mutex, or hand off the command line to the existing instance.
-    const auto mutex = acquireMutexOrAttemptHandoff(windowClassName.c_str(), nCmdShow);
-    if (!mutex)
+    bool handedOff = false;
+    auto mutex = acquireMutexOrAttemptHandoff(windowClassName.c_str(), nCmdShow, handedOff);
+    if (!mutex && handedOff)
     {
-        // The command line has been handed off. We can now exit.
+        // The command line has been handed off to the existing instance. We can now exit.
         // We do it with TerminateProcess() primarily to avoid WinUI shutdown issues.
         TerminateProcess(GetCurrentProcess(), gsl::narrow_cast<UINT>(0));
         __assume(false);
+    }
+    if (!mutex)
+    {
+        // We did not acquire the mutex AND we did not hand off the command line
+        // (an existing instance owns it but we declined to kill a healthy/busy
+        // window). Fail gracefully rather than silently TerminateProcess()'ing
+        // ourselves, which would manifest as a launch that does nothing. Make a
+        // final best-effort attempt to acquire so a just-departed instance is
+        // still handled; otherwise give up this launch without taking any window
+        // down.
+        mutex.reset(CreateMutexW(nullptr, TRUE, windowClassName.c_str()));
+        const auto alreadyExists = GetLastError() == ERROR_ALREADY_EXISTS;
+        if (alreadyExists || !mutex)
+        {
+            // Another instance genuinely owns the session and is alive. There is
+            // nothing safe to do here, so exit cleanly without disturbing it.
+            mutex.reset();
+            return;
+        }
     }
 
     _app = winrt::TerminalApp::App{};
