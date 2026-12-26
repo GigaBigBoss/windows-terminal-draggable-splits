@@ -418,6 +418,20 @@ namespace winrt::TerminalApp::implementation
         _tabView.TabStripDrop({ this, &TerminalPage::_onTabStripDrop });
         _tabView.TabDroppedOutside({ this, &TerminalPage::_onTabDroppedOutside });
 
+        // CUSTOM MOD (cross-window tab drag): A TabView's internal tab-drag
+        // gesture is XAML-island-local, so a tab dragged out of window A never
+        // raises TabStripDragOver/TabStripDrop on window B. To support dropping a
+        // dragged tab onto an ALREADY-OPEN window, we additionally listen for
+        // OS-level DragOver/Drop on the root TabRow (drop -> move as a tab) and on
+        // the TabContent region (drop -> move as a split of the pane under the
+        // cursor). These reuse the existing RequestReceiveContent move plumbing.
+        _tabRow.AllowDrop(true);
+        _tabRow.DragOver({ this, &TerminalPage::_onRootTabStripDragOver });
+        _tabRow.Drop({ this, &TerminalPage::_onRootTabStripDrop });
+        _tabContent.AllowDrop(true);
+        _tabContent.DragOver({ this, &TerminalPage::_onContentDragOver });
+        _tabContent.Drop({ this, &TerminalPage::_onContentDrop });
+
         _CreateNewTabFlyout();
 
         _UpdateTabWidthMode();
@@ -2754,6 +2768,36 @@ namespace winrt::TerminalApp::implementation
             args.Size() == 0)
         {
             return;
+        }
+
+        // CUSTOM MOD (drop onto pane region -> split): If this AttachContent is
+        // the result of a drag dropped onto our content area (rather than the tab
+        // strip), rewrite the leading NewTab action into a SplitPane so the moved
+        // content lands as a split of an existing pane instead of a new tab. We
+        // reuse the same INewContentArgs (which carries the __content GUID for the
+        // existing ControlInteractivity), so no terminal is recreated.
+        if (_pendingSplitAttach.active)
+        {
+            const auto pending = _pendingSplitAttach;
+            _pendingSplitAttach = {};
+
+            const auto& leading = args.GetAt(0);
+            if (leading.Action() == ShortcutAction::NewTab)
+            {
+                if (const auto& newTabArgs{ leading.Args().try_as<NewTabArgs>() })
+                {
+                    // Make sure the destination tab is the active one before splitting.
+                    if (pending.targetTabIndex < _tabs.Size())
+                    {
+                        _SelectTab(pending.targetTabIndex);
+                    }
+
+                    ActionAndArgs splitAction{};
+                    splitAction.Action(ShortcutAction::SplitPane);
+                    splitAction.Args(SplitPaneArgs{ pending.direction, newTabArgs.ContentArgs() });
+                    args.SetAt(0, splitAction);
+                }
+            }
         }
 
         const auto& firstAction = args.GetAt(0);
@@ -5880,6 +5924,22 @@ namespace winrt::TerminalApp::implementation
             return;
         }
 
+        // CUSTOM MOD (cross-window tab drag): If the drop just landed on another
+        // one of our windows (its OS-level Drop handler ran moments ago and moved
+        // the content), then this TabDroppedOutside is a false "tear out". The
+        // target window already detached our stashed tab via SendContentToOther /
+        // _sendDraggedTabToWindow, so _stashed.draggedTab would normally be null
+        // by now. But to be robust against ordering, also suppress the new-window
+        // tear-out if a cross-window drop was handled within the last moment.
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+        const auto handledAt = _lastCrossWindowDropHandledAt.load(std::memory_order_relaxed);
+        if (handledAt != 0 && (nowMs - handledAt) >= 0 && (nowMs - handledAt) < 1000)
+        {
+            // A cross-window move just consumed this drag. Don't also tear out.
+            return;
+        }
+
         // We need to convert the pointer point to a point that we can use
         // to position the new window. We'll use the drag offset from before
         // so that the tab in the new window is positioned so that it's
@@ -5904,6 +5964,190 @@ namespace winrt::TerminalApp::implementation
         _MoveContent(std::move(startupActions), windowId, tabIndex, dragPoint);
         // _RemoveTab will make sure to null out the _stashed.draggedTab
         _RemoveTab(*_stashed.draggedTab);
+    }
+
+    // CUSTOM MOD (cross-window tab drag): process-wide marker recording when a
+    // cross-window drop was last handled, so the source's TabDroppedOutside can
+    // tell a real tear-out from a "moved into another of our windows" drop.
+    std::atomic<int64_t> TerminalPage::_lastCrossWindowDropHandledAt{ 0 };
+
+    // CUSTOM MOD (cross-window tab drag): Returns true if the DragEventArgs carry
+    // a tab dragged from one of our own windows (same PID). Mirrors the guard in
+    // _onTabStripDragOver / _onTabStripDrop. In this single-process, multi-window
+    // model every window shares our PID, so the check distinguishes our tab drags
+    // from arbitrary external (e.g. file) drops.
+    bool TerminalPage::_isOurTabDrag(const winrt::Windows::UI::Xaml::DragEventArgs& e) const
+    {
+        const auto& props{ e.DataView().Properties() };
+        return props.HasKey(L"windowId") &&
+               props.HasKey(L"pid") &&
+               (winrt::unbox_value_or<uint32_t>(props.TryLookup(L"pid"), 0u) == GetCurrentProcessId());
+    }
+
+    // CUSTOM MOD (cross-window tab drag): OS-level DragOver on the root TabRow.
+    // Accept the move so the system will deliver a Drop to us.
+    void TerminalPage::_onRootTabStripDragOver(const winrt::Windows::Foundation::IInspectable& /*sender*/,
+                                               const winrt::Windows::UI::Xaml::DragEventArgs& e)
+    {
+        if (_isOurTabDrag(e))
+        {
+            e.AcceptedOperation(DataPackageOperation::Move);
+            e.DragUIOverride().IsCaptionVisible(false);
+            e.DragUIOverride().IsGlyphVisible(false);
+        }
+    }
+
+    // CUSTOM MOD (cross-window tab drag): OS-level Drop on the root TabRow. This
+    // is the cross-window analog of _onTabStripDrop: figure out the insert index
+    // and raise RequestReceiveContent so the existing move plumbing pulls the tab
+    // from the source window into us as a new tab.
+    void TerminalPage::_onRootTabStripDrop(const winrt::Windows::Foundation::IInspectable& /*sender*/,
+                                           const winrt::Windows::UI::Xaml::DragEventArgs& e)
+    {
+        if (!_isOurTabDrag(e))
+        {
+            return;
+        }
+
+        const auto& windowIdObj{ e.DataView().Properties().TryLookup(L"windowId") };
+        if (windowIdObj == nullptr)
+        {
+            return;
+        }
+        const uint64_t src{ winrt::unbox_value<uint64_t>(windowIdObj) };
+
+        // Don't try to move a tab into the window it already lives in; that's a
+        // no-op reorder which the TabView itself handles.
+        if (src == _WindowProperties.WindowId())
+        {
+            return;
+        }
+
+        // Determine the insert index, relative to the tab strip. Mirrors the
+        // logic in _onTabStripDrop, but the drop position here is relative to the
+        // TabRow, so project it onto each TabViewItem.
+        auto index = -1;
+        for (auto i = 0u; i < _tabView.TabItems().Size(); i++)
+        {
+            if (const auto& item{ _tabView.ContainerFromIndex(i).try_as<winrt::MUX::Controls::TabViewItem>() })
+            {
+                const auto posX{ e.GetPosition(item).X };
+                const auto itemWidth{ item.ActualWidth() };
+                if (posX < itemWidth / 2)
+                {
+                    index = i;
+                    break;
+                }
+            }
+        }
+
+        // This is a plain tab move (not a split).
+        _pendingSplitAttach = {};
+
+        // Mark that we handled a cross-window drop so the source's
+        // TabDroppedOutside won't also tear the tab into a new window.
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+        _lastCrossWindowDropHandledAt.store(nowMs, std::memory_order_relaxed);
+
+        const auto request = winrt::make_self<RequestReceiveContentArgs>(src, _WindowProperties.WindowId(), index);
+        RequestReceiveContent.raise(*this, *request);
+    }
+
+    // CUSTOM MOD (drop onto pane region -> split): OS-level DragOver on the
+    // TabContent (pane) region. Accept the move and hint that the drop will
+    // become a split.
+    void TerminalPage::_onContentDragOver(const winrt::Windows::Foundation::IInspectable& /*sender*/,
+                                          const winrt::Windows::UI::Xaml::DragEventArgs& e)
+    {
+        if (_isOurTabDrag(e))
+        {
+            e.AcceptedOperation(DataPackageOperation::Move);
+            e.DragUIOverride().IsCaptionVisible(false);
+            e.DragUIOverride().IsGlyphVisible(false);
+        }
+    }
+
+    // CUSTOM MOD (drop onto pane region -> split): OS-level Drop on the
+    // TabContent region. The dragged content is attached as a split of the
+    // focused pane of our currently-visible tab. The split direction is chosen
+    // from which quadrant of the content area the drop landed on (mirroring the
+    // left/right -> vertical, top/bottom -> horizontal convention used by the
+    // draggable-splits mod): a drop on the left/right half splits Right (a new
+    // pane beside), top/bottom splits Down.
+    void TerminalPage::_onContentDrop(const winrt::Windows::Foundation::IInspectable& /*sender*/,
+                                      const winrt::Windows::UI::Xaml::DragEventArgs& e)
+    {
+        if (!_isOurTabDrag(e))
+        {
+            return;
+        }
+
+        const auto& windowIdObj{ e.DataView().Properties().TryLookup(L"windowId") };
+        if (windowIdObj == nullptr)
+        {
+            return;
+        }
+        const uint64_t src{ winrt::unbox_value<uint64_t>(windowIdObj) };
+
+        // We must have a tab to host the split.
+        const auto targetTabIndex = _GetFocusedTabIndex();
+        if (!targetTabIndex)
+        {
+            return;
+        }
+        const auto targetTab = _GetTabImpl(_tabs.GetAt(*targetTabIndex));
+        if (!targetTab)
+        {
+            // e.g. the settings tab is focused; can't split it. Fall back to a tab move.
+            const auto request = winrt::make_self<RequestReceiveContentArgs>(src, _WindowProperties.WindowId(), static_cast<uint32_t>(-1));
+            const auto nowMsFallback = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::steady_clock::now().time_since_epoch())
+                                           .count();
+            _lastCrossWindowDropHandledAt.store(nowMsFallback, std::memory_order_relaxed);
+            _pendingSplitAttach = {};
+            RequestReceiveContent.raise(*this, *request);
+            return;
+        }
+
+        // Choose a split direction based on the drop location within the content.
+        const auto pos = e.GetPosition(_tabContent);
+        const auto w = _tabContent.ActualWidth();
+        const auto h = _tabContent.ActualHeight();
+        auto direction = SplitDirection::Right;
+        if (w > 0 && h > 0)
+        {
+            // Normalize to [0,1] and pick the dominant axis distance from center.
+            const auto fx = pos.X / w; // 0..1 across width
+            const auto fy = pos.Y / h; // 0..1 across height
+            const auto dx = std::abs(fx - 0.5);
+            const auto dy = std::abs(fy - 0.5);
+            if (dy > dx)
+            {
+                // Nearer top/bottom edge -> horizontal split (stacked).
+                direction = (fy < 0.5) ? SplitDirection::Up : SplitDirection::Down;
+            }
+            else
+            {
+                // Nearer left/right edge -> vertical split (side-by-side).
+                direction = (fx < 0.5) ? SplitDirection::Left : SplitDirection::Right;
+            }
+        }
+
+        // Stash the split request; our own AttachContent will consult it.
+        _pendingSplitAttach.active = true;
+        _pendingSplitAttach.targetTabIndex = *targetTabIndex;
+        _pendingSplitAttach.direction = direction;
+
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+        _lastCrossWindowDropHandledAt.store(nowMs, std::memory_order_relaxed);
+
+        // tabIndex carries the target tab so AttachContent can select it before splitting.
+        const auto request = winrt::make_self<RequestReceiveContentArgs>(src, _WindowProperties.WindowId(), *targetTabIndex);
+        RequestReceiveContent.raise(*this, *request);
     }
 
     /// <summary>

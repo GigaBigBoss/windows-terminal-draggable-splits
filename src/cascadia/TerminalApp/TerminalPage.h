@@ -303,6 +303,27 @@ namespace winrt::TerminalApp::implementation
             winrt::Windows::Foundation::Point dragOffset{ 0, 0 };
         } _stashed;
 
+        // CUSTOM MOD (cross-window tab drag): When a tab is dropped onto another
+        // one of OUR windows' tab strip or content region, that target window
+        // handles the OS-level Drop synchronously and sets this flag. The SOURCE
+        // window's TabView still fires TabDroppedOutside afterwards; we use this
+        // (a process-wide "last handled" timestamp) to suppress the tear-out to a
+        // new window, so the gesture is treated as a MOVE, not a tear-out.
+        static std::atomic<int64_t> _lastCrossWindowDropHandledAt;
+
+        // CUSTOM MOD (drop onto pane region -> split): When content is received
+        // as the result of a drop onto our content area, we want it attached as a
+        // split of an existing pane rather than as a new tab. The target window
+        // stashes the requested split here right before raising RequestReceiveContent;
+        // AttachContent consults it and rewrites the leading NewTab action into a
+        // SplitPane targeting the focused pane of the given tab.
+        struct PendingSplitAttach
+        {
+            bool active{ false };
+            uint32_t targetTabIndex{ 0 };
+            winrt::Microsoft::Terminal::Settings::Model::SplitDirection direction{ winrt::Microsoft::Terminal::Settings::Model::SplitDirection::Automatic };
+        } _pendingSplitAttach;
+
         safe_void_coroutine _NewTerminalByDrop(const Windows::Foundation::IInspectable&, winrt::Windows::UI::Xaml::DragEventArgs e);
 
         __declspec(noinline) CommandPalette _loadCommandPaletteSlowPath();
@@ -566,6 +587,17 @@ namespace winrt::TerminalApp::implementation
         void _onTabStripDragOver(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
         void _onTabStripDrop(winrt::Windows::Foundation::IInspectable sender, winrt::Windows::UI::Xaml::DragEventArgs e);
         void _onTabDroppedOutside(winrt::Windows::Foundation::IInspectable sender, winrt::Microsoft::UI::Xaml::Controls::TabViewTabDroppedOutsideEventArgs e);
+
+        // CUSTOM MOD (cross-window tab drag): OS-level drag handlers wired on the
+        // root TabRow and TabContent elements (see TerminalPage.xaml). Unlike the
+        // TabView's internal TabStripDragOver/TabStripDrop (which are XAML-island
+        // local and never fire for a drag that started in another window), these
+        // fire for drags crossing between our top-level windows.
+        bool _isOurTabDrag(const winrt::Windows::UI::Xaml::DragEventArgs& e) const;
+        void _onRootTabStripDragOver(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
+        void _onRootTabStripDrop(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
+        void _onContentDragOver(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
+        void _onContentDrop(const winrt::Windows::Foundation::IInspectable& sender, const winrt::Windows::UI::Xaml::DragEventArgs& e);
 
         void _DetachPaneFromWindow(std::shared_ptr<Pane> pane);
         void _DetachTabFromWindow(const winrt::com_ptr<Tab>& tabImpl);
